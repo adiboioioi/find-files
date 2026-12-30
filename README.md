@@ -1,13 +1,19 @@
+<div align="center">
+
 # Find Files
 
 **Instant, Spotlight-style file and folder search for Windows 11.**
 
-A lightweight, portable **1.06 MB** desktop app with zero extra dependencies, designed to feel fast, quiet, and familiar. Press `Ctrl+Alt+Space`, type a few letters (even with a typo), and open what you need in milliseconds.
+[![Download v2.11.1](https://img.shields.io/badge/Download-v2.11.1-0A6B5C?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/adiboioioi/find-files/releases/tag/v2.11.1)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/adiboioioi/find-files/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white&color=141A16)](https://github.com/adiboioioi/find-files/actions/workflows/ci.yml)
+![Portable 1.06 MB](https://img.shields.io/badge/Portable-1.06%20MB-0A6B5C?style=for-the-badge)
+![License MIT](https://img.shields.io/badge/License-MIT-24292F?style=for-the-badge)
 
-![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0A66CC)
-![Size](https://img.shields.io/badge/portable%20exe-1.06%20MB-2ea44f)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
-![Release](https://img.shields.io/badge/release-v2.11.1-blue)
+**[Download v2.11.1](https://github.com/adiboioioi/find-files/releases/tag/v2.11.1)** · [Screenshots](#screenshots) · [Highlights](#highlights) · [Performance](#performance--memory-usage) · [Shortcuts](#keyboard-shortcuts) · [Report a bug](https://github.com/adiboioioi/find-files/issues/new?template=bug_report.yml)
+
+*Lightweight single executable with zero extra runtime dependencies. No sign-in, telemetry, or internet required.*
+
+</div>
 
 ---
 
