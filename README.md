@@ -4,12 +4,12 @@
 
 **Instant, Spotlight-style file and folder search for Windows 11.**
 
-[![Download v2.11.2](https://img.shields.io/badge/Download-v2.11.2-0A6B5C?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/adiboioioi/find-files/releases/tag/v2.11.2)
+[![Download v2.11.3](https://img.shields.io/badge/Download-v2.11.3-0A6B5C?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/adiboioioi/find-files/releases/tag/v2.11.3)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/adiboioioi/find-files/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white&color=141A16)](https://github.com/adiboioioi/find-files/actions/workflows/ci.yml)
-![Portable 1.06 MB](https://img.shields.io/badge/Portable-1.06%20MB-0A6B5C?style=for-the-badge)
+![Portable 1.07 MiB](https://img.shields.io/badge/Portable-1.07%20MiB-0A6B5C?style=for-the-badge)
 ![License MIT](https://img.shields.io/badge/License-MIT-24292F?style=for-the-badge)
 
-**[Download v2.11.2](https://github.com/adiboioioi/find-files/releases/tag/v2.11.2)** · [Screenshots](#screenshots) · [Highlights](#highlights) · [Performance](#performance--memory-usage) · [Shortcuts](#keyboard-shortcuts) · [Report a bug](https://github.com/adiboioioi/find-files/issues/new?template=bug_report.yml)
+**[Download v2.11.3](https://github.com/adiboioioi/find-files/releases/tag/v2.11.3)** · [Screenshots](#screenshots) · [Highlights](#highlights) · [Performance](#performance--memory-usage) · [Shortcuts](#keyboard-shortcuts) · [Report a bug](https://github.com/adiboioioi/find-files/issues/new?template=bug_report.yml)
 
 *Lightweight single executable with zero extra runtime dependencies. No sign-in, telemetry, or internet required.*
 
@@ -48,38 +48,48 @@
 
 ## Performance & Memory Usage
 
-Benchmarked and stress-tested on Windows 11 x64 against a real-world local index of **~1.2 million files and folders**.
+### Find Files vs. Windows Search
 
-### Search Speed (1.2M items)
+On one Windows 11 laptop, **both engines found all 50 sampled Windows-indexed paths** within the first 100 results. Median search time was **10.49 ms for Find Files** and **68.18 ms for Windows Search**. That gives Find Files a **6.5× speedup** on this sample.
 
-| Query type | Earlier build (v2.9.2) | Latest (v2.11.0 / v2.11.1) | Improvement |
+Each query used the file or folder name. Find Files used its normal fuzzy ranking. Windows Search used exact filename equality. A hit required the full path to match.
+
+### Short queries and typos
+
+A separate test ran 12 queries five times each after warming up. The queries included `u`, `uos`, `report`, `inovice` and `tax inovice`. P95 is the time within which 95% of searches finished.
+
+| Search method | Median | P95 | 60 back-to-back queries |
 |---|---:|---:|---:|
-| Short query (`u`) | 208 ms | **3.5 ms** | **~60× faster** |
-| Folder name (`doc`) | 222 ms | **3.1 ms** | **~72× faster** |
-| Common word (`report`) | 635 ms | **5.8 ms** | **~109× faster** |
-| Exact word (`invoice`) | 632 ms | **18.3 ms** | **~35× faster** |
-| Typo search (`inovice`) | 591 ms | **17.3 ms** | **~34× faster** |
-| System word (`windows`) | 564 ms | **3.3 ms** | **~170× faster** |
-| Combined 10-query total | 3,694 ms | **71.0 ms** | **~52× faster** |
+| **Find Files v2.11.3** | **6.56 ms** | **14.79 ms** | **0.438 s** |
+| Windows Search · filename prefix | 89.94 ms | 278.60 ms | 6.603 s |
+| Windows Search · indexed word prefix | 123.54 ms | 186.43 ms | 6.072 s |
+| Windows Search · filename substring | 384.72 ms | 3,571.09 ms | 37.007 s |
 
-*Measured inside the search engine on ~1.2M-entry local snapshots (median of repeated runs, excluding UI painting and the brief typing delay).*
+These methods can return different results. Find Files searches names and parent paths with typo tolerance. The Windows queries search filenames. The burst column sums the timed calls in a separate 60-query run.
 
-### Memory, CPU & Idle Stress Tests
+### What changed in v2.11.3
 
-| Metric | Earlier build | Latest (v2.11.2) | Change |
-|---|---:|---:|---:|
-| Peak RAM while searching (1.2M items) | 665 MB | **158–178 MB** | **−73% to −76%** |
-| Peak RAM while saving the index | 1,135 MB | **159 MB** | **−86%** |
-| Full disk scan of 1.2M items | — | **~14 s** (172 MB peak RAM) | Flat memory |
-| Startup index load | 1.98 s | **1.66 s** | **−16%** |
-| Idle CPU in system tray | 1.80M cycles/s | **0.16M cycles/s** (0% CPU) | **11.2× lower** |
-| Idle background disk I/O | 6 ops/s | **0 ops/s** | **−100%** |
-| UI handles across 320 file types | 1,607 GDI / 547 USER | **455 GDI / 163 USER** | **−71%** |
-| Standalone executable size | — | **1.06 MB** | Portable |
+| Measurement | v2.11.2 | v2.11.3 |
+|---|---:|---:|
+| Median search time | 9.76 ms | **6.56 ms** |
+| P95 search time | 56.81 ms | **14.79 ms** |
+| Median for `uos` | 56.92 ms | **6.83 ms** |
+| CPU time across cores for 60 consecutive queries | 5.27 s | **2.31 s** |
+| Worker memory after the burst | 158.2 MiB | 158.8 MiB |
+| Peak worker memory during indexing and sampling | 174.6 MiB | 175.7 MiB |
 
-**Stress test results:** Tested across full 1.2M-item disk indexing, idle operation in the tray with live drive watching (zero CPU time and zero memory drift), 200 rapid back-to-back searches, 320 distinct file extensions, and 6,000 live file create/rename/delete operations. No memory leaks were observed.
+The two versions returned identical first-page paths, order and file types in **360 paired runs** on the same index. In a separate check of 150 known paths, 144 appeared on the first page. Pressing `F3` reached the remaining six.
 
-*Results will vary depending on your PC, drive speed, and total file count.*
+<details>
+<summary>Test setup and limitations</summary>
+
+- Windows 11 Home x64, Intel Core i7-13650HX, 32 GB RAM, two local NTFS drives.
+- Find Files indexed 1,173,454 entries in 9.27 seconds. Windows denied access 98 times. The Windows Search catalog contained 155,547 rows on C: and none on D:. File Explorer can also traverse unindexed folders.
+- The known-path check sampled 50 paths per drive from Find Files and 50 from Windows Search. Each sample favors its source engine. These results do not establish laptop-wide recall.
+- Timings cover up to 100 results per query. Windows Search used a persistent ADO connection to SystemIndex, including provider and result-transfer time. Find Files used its optimized Rust search worker. The tests exclude typing delay, window rendering and File Explorer traversal.
+- Memory and CPU figures cover the Find Files benchmark worker. The popup and live filesystem watchers were inactive. Results vary with hardware, index coverage and query mix.
+
+</details>
 
 ---
 
@@ -90,6 +100,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 | `Ctrl+Alt+Space` | Show or hide Find Files (customizable in **Settings**) |
 | `↑` / `↓` | Move through results |
 | `Enter` | Open the selected file or folder |
+| `F3` / `Shift+F3` | Next / previous page of 100 results (v2.11.3) |
 | `Ctrl+Enter` | Show the selected item in File Explorer |
 | `Ctrl+,` | Open **Settings** |
 | `Ctrl+S` | Save **Settings** |
@@ -99,7 +110,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 
 ## Getting Started
 
-1. Download **`FindFiles-v2.11.2.exe`** from the [Releases](https://github.com/adiboioioi/find-files/releases) page.
+1. Download **`FindFiles-v2.11.3.exe`** from the [Releases](https://github.com/adiboioioi/find-files/releases) page.
 2. Run it — Find Files opens immediately and starts building your local index.
 3. Click outside or press `Esc` to tuck it into the system tray. Use **Exit** from the tray icon menu to close it completely.
 
@@ -116,7 +127,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 
 ## Current Status & Notes
 
-Find Files **v2.11.2** is ready for everyday testing and early feedback. Please note:
+Find Files **v2.11.3** targets Windows 11 x64.
 
 - The executable is **unsigned** at this time.
 - Primary testing has been performed on Windows 11 x64 on a single PC; feedback from multi-monitor mixed-DPI setups, removable drives, and screen readers (Narrator) is welcome in Issues.

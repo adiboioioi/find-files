@@ -81,6 +81,7 @@ pub(crate) struct Query {
     prefix_mask: u32,
     prefix_bit: u64,
     required_pairs: u64,
+    fuzzy_signature: u64,
     include_generated: bool,
     include_system: bool,
     include_git: bool,
@@ -112,6 +113,12 @@ impl Query {
             .any(|component| component == "git");
         Self {
             prefix_bit: prefix_bit(prefix(&text)),
+            fuzzy_signature: text
+                .split_whitespace()
+                .filter(|term| term.chars().count() >= 4)
+                .map(signature)
+                .max_by_key(|bits| bits.count_ones())
+                .unwrap_or(0),
             required_pairs: text
                 .split_whitespace()
                 .filter(|term| term.chars().count() < 4)
@@ -130,6 +137,16 @@ impl Query {
             include_system,
             include_git,
         }
+    }
+
+    pub fn visible(&self, flags: u32) -> bool {
+        (flags & GENERATED == 0 || self.include_generated)
+            && (flags & SYSTEM == 0 || self.include_system)
+            && (flags & GIT == 0 || self.include_git)
+    }
+
+    pub fn single(&self) -> bool {
+        self.terms.len() == 1
     }
 
     pub fn is_empty(&self) -> bool {
@@ -164,8 +181,10 @@ impl Query {
         true
     }
     #[inline]
-    pub fn folder_candidate(&self, pairs: u64) -> bool {
-        self.required_pairs & !pairs == 0
+    pub fn folder_candidate(&self, pairs: u64, letters: u64) -> bool {
+        // Any one edit can lose at most one distinct character of a term.
+        let missing = self.fuzzy_signature & !letters;
+        self.required_pairs & !pairs == 0 && missing & missing.wrapping_sub(1) == 0
     }
 
     #[inline]
@@ -200,10 +219,7 @@ impl Query {
         last: &mut Option<Option<u32>>,
         worst: u32,
     ) -> Option<u32> {
-        if (entry.flags & GENERATED != 0 && !self.include_generated)
-            || (entry.flags & SYSTEM != 0 && !self.include_system)
-            || (entry.flags & GIT != 0 && !self.include_git)
-        {
+        if !self.visible(entry.flags) {
             return None;
         }
         if self.text == entry.name {
@@ -230,9 +246,11 @@ impl Query {
                 return None;
             }
             let parent = if i == 0 {
-                *last.get_or_insert_with(|| term.parent_score(entry))
+                *last.get_or_insert_with(|| {
+                    term.parent_score(entry, worst >= 13 || self.terms.len() > 1)
+                })
             } else {
-                term.parent_score(entry)
+                term.parent_score(entry, true)
             };
             score += if parent == Some(4) {
                 4
@@ -250,11 +268,12 @@ impl Query {
 }
 
 impl Term {
-    fn parent_score(&self, entry: &Entry) -> Option<u32> {
+    fn parent_score(&self, entry: &Entry, allow_fuzzy: bool) -> Option<u32> {
         let missing = (self.signature & !entry.filter.parent).count_ones();
         if missing == 0 && entry.parent.contains(&self.text) {
             Some(4)
-        } else if missing <= 1
+        } else if allow_fuzzy
+            && missing <= 1
             && self.characters.len() >= 4
             && fuzzy(&self.characters, entry.parent)
         {
@@ -326,16 +345,20 @@ fn one_edit(query: &[char], word: &str) -> bool {
     candidate.nth(1).is_none()
 }
 
-pub(crate) struct Ranked {
+pub(crate) type Cursor = (u32, PathBuf);
+
+pub(crate) struct Ranked<'a> {
+    after: Option<&'a Cursor>,
     entries: BinaryHeap<(u32, PathBuf)>,
     limit: usize,
     last_parent: Option<Option<u32>>,
     scratch: PathBuf,
 }
 
-impl Ranked {
-    pub fn new(limit: usize) -> Self {
+impl<'a> Ranked<'a> {
+    pub fn new(limit: usize, after: Option<&'a Cursor>) -> Self {
         Self {
+            after,
             entries: BinaryHeap::new(),
             limit,
             last_parent: None,
@@ -349,6 +372,11 @@ impl Ranked {
         } else {
             self.entries.peek().unwrap().0
         }
+    }
+
+    // If the first term cannot match the shared parent, it must match the name.
+    pub fn parent_missed(&self) -> bool {
+        self.last_parent == Some(None)
     }
 
     pub fn begin_folder(&mut self) {
@@ -376,11 +404,17 @@ impl Ranked {
         let Some(score) = query.score_cached(entry, &mut self.last_parent, worst) else {
             return;
         };
-        if score > worst {
+        if score > worst || self.after.is_some_and(|a| score < a.0) {
             return;
         }
         self.scratch.clear();
         build(&mut self.scratch);
+        if self
+            .after
+            .is_some_and(|a| score == a.0 && self.scratch <= a.1)
+        {
+            return;
+        }
         if self.entries.len() < self.limit {
             self.entries.push((score, self.scratch.clone()));
         } else if let Some(mut tail) = self.entries.peek_mut()
@@ -398,6 +432,11 @@ impl Ranked {
         }
     }
 
+    pub fn sorted(self) -> Vec<Cursor> {
+        self.entries.into_sorted_vec()
+    }
+
+    #[cfg(test)]
     pub fn finish(self) -> Vec<PathBuf> {
         self.entries
             .into_sorted_vec()
@@ -469,7 +508,7 @@ mod tests {
 
     #[test]
     fn exact_names_outrank_prefixes_and_parent_matches() {
-        let mut ranked = Ranked::new(2);
+        let mut ranked = Ranked::new(2, None);
         for path in [r"C:\report\slides.pptx", r"C:\A\reports", r"C:\B\report"] {
             let path = PathBuf::from(path);
             let parent = path.parent().unwrap().to_string_lossy().to_lowercase();

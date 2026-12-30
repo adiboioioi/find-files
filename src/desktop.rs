@@ -1,5 +1,6 @@
 use crate::admin;
 use crate::index::{Catalog, Exclusions, Indexer, ResultRow, Status};
+use crate::matching::Cursor;
 use crate::popup::{
     self, COLLAPSED_HEIGHT, EXPANDED_HEIGHT, NO_RESULTS_HEIGHT, OUTSIDE_CLICK, OUTSIDE_KEY,
     OutsideClicks, POPUP_WIDTH, SETTINGS_HEIGHT,
@@ -260,8 +261,7 @@ unsafe extern "system" fn window_proc(
                         let field = FIELD_BRUSH.load(Ordering::Acquire);
                         let panel = PANEL_BRUSH.load(Ordering::Acquire);
                         if !panel.is_null() && !field.is_null() {
-                            let is_search =
-                                (lparam as HWND) == SEARCH_HWND.load(Ordering::Acquire);
+                            let is_search = (lparam as HWND) == SEARCH_HWND.load(Ordering::Acquire);
                             let (bg, brush) = if is_search {
                                 (PANEL, panel)
                             } else {
@@ -292,12 +292,14 @@ unsafe extern "system" fn window_proc(
 }
 
 struct Request {
+    after: Option<Cursor>,
     id: u64,
     generation: u64,
     text: String,
 }
 
 struct Answer {
+    next: Option<Cursor>,
     id: u64,
     generation: u64,
     rows: Vec<ResultRow>,
@@ -357,6 +359,8 @@ struct Ui {
     selected_index: Option<usize>,
     scroll_y: i32,
     reset_scroll: bool,
+    pages: Vec<Cursor>,
+    next_page: Option<Cursor>,
     scrollbar_track: RECT,
     scrollbar_thumb: RECT,
     dragging_thumb: Option<(i32, i32)>,
@@ -413,10 +417,12 @@ impl Ui {
                     request = newer;
                 }
                 let stale = || worker_id.load(Ordering::Acquire) != request.id;
-                let rows = worker_catalog.search(&request.text, stale);
+                let (rows, next) =
+                    worker_catalog.page(&request.text, request.after.as_ref(), stale);
                 if !stale() {
                     let sent = answered
                         .send(Answer {
+                            next,
                             id: request.id,
                             generation: request.generation,
                             rows,
@@ -494,6 +500,8 @@ impl Ui {
             selected_index: None,
             scroll_y: 0,
             reset_scroll: false,
+            pages: Vec::new(),
+            next_page: None,
             scrollbar_track: RECT::default(),
             scrollbar_thumb: RECT::default(),
             dragging_thumb: None,
@@ -1593,6 +1601,7 @@ impl Ui {
         self.pending = self
             .queries
             .send(Request {
+                after: self.pages.last().cloned(),
                 id,
                 generation: self.status.generation,
                 text: query,
@@ -1602,6 +1611,8 @@ impl Ui {
     }
 
     fn query_changed(&mut self) {
+        self.pages.clear();
+        self.next_page = None;
         self.shell_epoch = self.shell_epoch.wrapping_add(1);
         self.pressed_action = None;
         self.request_id.fetch_add(1, Ordering::AcqRel);
@@ -1632,6 +1643,7 @@ impl Ui {
             if answer.id == self.request_id.load(Ordering::Acquire) {
                 self.pending = false;
                 self.generation = answer.generation;
+                self.next_page = answer.next;
                 self.render_rows(answer.rows);
             }
         }
@@ -1742,6 +1754,23 @@ impl Ui {
         let no_query = text(self.controls.search).trim().is_empty();
         let status = if let Some(note) = &self.note {
             note.clone()
+        } else if !no_query && (self.next_page.is_some() || !self.pages.is_empty()) {
+            let next = if self.next_page.is_some() {
+                " · F3 next"
+            } else {
+                ""
+            };
+            let prev = if self.pages.is_empty() {
+                ""
+            } else {
+                " · Shift+F3 back"
+            };
+            let admin = if self.admin.is_some() {
+                "Admin · "
+            } else {
+                ""
+            };
+            format!("{admin}Page {}{prev}{next}", self.pages.len() + 1)
         } else if !self.admin_status.is_empty() {
             self.admin_status.clone()
         } else if let Some(warning) = &self.status.warning {
@@ -1751,8 +1780,12 @@ impl Ui {
                 format!("Indexing · {} items", self.status.count)
             } else {
                 let mut text = format!("{} items indexed", self.status.count);
-                if self.status.skipped != 0 {
-                    text.push_str(&format!(" · {} skipped", self.status.skipped));
+                if self.status.denied != 0 {
+                    text.push_str(&format!(" · {} access denied", self.status.denied));
+                }
+                let other = self.status.skipped.saturating_sub(self.status.denied);
+                if other != 0 {
+                    text.push_str(&format!(" · {other} other errors"));
                 }
                 text
             }
@@ -1763,9 +1796,7 @@ impl Ui {
                 "No matching files or folders".into()
             }
         } else {
-            if self.rows.len() >= 100 {
-                "Top 100 results".into()
-            } else if self.rows.len() == 1 {
+            if self.rows.len() == 1 {
                 "1 result".into()
             } else {
                 format!("{} results", self.rows.len())
@@ -3633,6 +3664,20 @@ impl Ui {
             return false;
         }
         match key {
+            VK_F3 if !is_repeat && !self.pending && !self.debounced_query => {
+                if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+                    if self.pages.pop().is_none() {
+                        return true;
+                    }
+                } else if let Some(cursor) = self.next_page.take() {
+                    self.pages.push(cursor);
+                } else {
+                    return true;
+                }
+                self.reset_scroll = true;
+                self.note = None;
+                self.dispatch_query(text(self.controls.search));
+            }
             VK_RETURN => self.activate(ctrl),
             VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT if !self.rows.is_empty() => {
                 let current = self.selected().unwrap_or(0);
@@ -3718,6 +3763,15 @@ impl Ui {
             if menu.is_null() {
                 return;
             }
+            let status = self.catalog.status().unwrap_or_else(|| self.status.clone());
+            if status.skipped > 0 {
+                let detail = format!(
+                    "Standard scan · {} access denied · {} other errors",
+                    status.denied,
+                    status.skipped.saturating_sub(status.denied)
+                );
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(detail).as_ptr());
+            }
             let admin = if self.admin.is_some() {
                 "End administrator search"
             } else {
@@ -3787,6 +3841,8 @@ impl Ui {
             self.request_id.fetch_add(1, Ordering::AcqRel);
             self.pending = false;
             self.generation = u64::MAX;
+            self.pages.clear();
+            self.next_page = None;
             self.admin = None;
             self.render_rows(Vec::new());
         }

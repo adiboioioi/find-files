@@ -1,4 +1,4 @@
-use crate::matching::{self, Entry, Filter, Query, Ranked};
+use crate::matching::{self, Cursor, Entry, Filter, Query, Ranked};
 use crate::storage::{read_u32, read_wide, write_atomic, write_wide};
 use crate::watch::{Change, DriveWatch};
 use crate::win::{self, Root, wide};
@@ -119,8 +119,8 @@ struct Folder {
     path: Box<Path>,
     signature: u64,
     alternate_parent: bool,
+    flags: u32,
 
-    pairs: u64,
     rows: Vec<Record>,
     bytes: Vec<u8>,
     unused: usize,
@@ -147,7 +147,13 @@ impl Folder {
             .binary_search_by(|row| row.name(&self.bytes).cmp(name))
     }
 
-    fn insert(&mut self, path: &Path, directory: bool, scan: u64, prefixes: &mut u64) -> bool {
+    fn insert(
+        &mut self,
+        path: &Path,
+        directory: bool,
+        scan: u64,
+        filter: &mut FolderFilter,
+    ) -> bool {
         let leaf = path.file_name().unwrap_or(path.as_os_str());
         let name = leaf.to_string_lossy().to_lowercase();
         let original = if path.parent().map(Path::as_os_str) == Some(self.path.as_os_str()) {
@@ -179,11 +185,12 @@ impl Folder {
             start: self.bytes.len(),
             state,
         };
-        *prefixes |= matching::prefix_bit(record.prefix & 0xff)
+        filter.prefixes |= matching::prefix_bit(record.prefix & 0xff)
             | matching::prefix_bit(record.prefix & 0xffff)
             | matching::prefix_bit(record.prefix & 0xffffff)
             | matching::prefix_bit(record.prefix);
-        self.pairs |= matching::pairs(&name);
+        filter.pairs |= matching::pairs(&name);
+        filter.letters |= record.signature;
         let needed = name.len()
             + raw.len()
             + if name.len().max(raw.len()) < 255 {
@@ -228,11 +235,19 @@ impl Folder {
     }
 }
 
+// Contiguous summaries let the search skip an entire folder before touching
+// its rows. Deletions can leave extra bits, never hide a surviving match.
+struct FolderFilter {
+    prefixes: u64,
+    pairs: u64,
+    letters: u64,
+}
+
 #[derive(Default)]
 struct Records {
     slots: BTreeMap<Arc<str>, usize>,
     folders: Vec<Folder>,
-    prefixes: Vec<u64>,
+    filters: Vec<FolderFilter>,
     count: usize,
 }
 
@@ -263,11 +278,16 @@ impl Records {
         let key: Arc<str> = key.into();
         let i = self.folders.len();
         self.slots.insert(key.clone(), i);
-        self.prefixes.push(0);
+        let signature = matching::signature(&key);
+        self.filters.push(FolderFilter {
+            prefixes: 0,
+            pairs: matching::pairs(&key),
+            letters: signature,
+        });
         self.folders.push(Folder {
             alternate_parent: false,
-            pairs: matching::pairs(&key),
-            signature: matching::signature(&key),
+            flags: matching::flags(&key, "", false),
+            signature,
             key,
             path: path.into(),
             rows: Vec::with_capacity(1),
@@ -278,7 +298,7 @@ impl Records {
     }
 
     fn drop_folder(&mut self, slot: usize) {
-        self.prefixes.swap_remove(slot);
+        self.filters.swap_remove(slot);
         let old = self.folders.swap_remove(slot);
         self.count -= old.rows.len();
         self.slots.remove(&old.key);
@@ -318,7 +338,7 @@ impl Records {
         }
         if self.folders.capacity() > self.folders.len().saturating_mul(2).max(64) {
             self.folders.shrink_to_fit();
-            self.prefixes.shrink_to_fit();
+            self.filters.shrink_to_fit();
         }
     }
 
@@ -346,7 +366,7 @@ impl Records {
         }
         if self.folders.capacity() > self.folders.len() * 2 {
             self.folders.shrink_to_fit();
-            self.prefixes.shrink_to_fit();
+            self.filters.shrink_to_fit();
         }
     }
 
@@ -372,6 +392,7 @@ pub(crate) struct Status {
     pub indexing: bool,
     pub count: usize,
     pub skipped: usize,
+    pub denied: usize,
     pub warning: Option<String>,
 }
 
@@ -396,10 +417,20 @@ impl Catalog {
         data.state.count = data.normal.len() + data.admin.len();
     }
 
+    #[cfg(test)]
     pub fn search(&self, text: &str, canceled: impl Fn() -> bool + Sync) -> Vec<ResultRow> {
+        self.page(text, None, canceled).0
+    }
+
+    pub fn page(
+        &self,
+        text: &str,
+        after: Option<&Cursor>,
+        canceled: impl Fn() -> bool + Sync,
+    ) -> (Vec<ResultRow>, Option<Cursor>) {
         let query = Query::new(text);
         if query.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let data = self.0.read().unwrap_or_else(|poison| poison.into_inner());
         let required = query.required_signature();
@@ -407,12 +438,17 @@ impl Catalog {
         let workers = (data.state.count / 100_000)
             .clamp(1, 8)
             .min(thread::available_parallelism().map_or(1, usize::from));
-        // The global top 100 must be in the union of the local top 100s.
+        // Keep one lookahead per heap to detect another page without dropping ties.
+        // Start with the first eighth in storage order for sequential access
+        // and early score bounds on rare queries, then reverse the longer tail.
+        // walk uses a LIFO stack, so sibling folders usually arrive in descending
+        // order. Visit them backwards to fill the heap with early path ties first.
+        // Correctness never depends on the order (watch events can append anywhere).
         let next = [AtomicU64::new(0), AtomicU64::new(0)];
         // Once any worker has a full heap, worse scores cannot make the global top 100.
         let shared_bound = std::sync::atomic::AtomicU32::new(u32::MAX);
         let scan = || {
-            let mut ranked = Ranked::new(MAX_RESULTS);
+            let mut ranked = Ranked::new(MAX_RESULTS + 1, after);
             for (kind, records) in [&data.normal, &data.admin].into_iter().enumerate() {
                 loop {
                     const BLOCK: usize = 128;
@@ -421,17 +457,33 @@ impl Catalog {
                         break;
                     }
                     if canceled() {
-                        return Ranked::new(MAX_RESULTS);
+                        return Ranked::new(MAX_RESULTS + 1, after);
                     }
                     let bound = shared_bound
                         .fetch_min(ranked.worst(), Ordering::Relaxed)
                         .min(ranked.worst());
-                    for j in start..(start + BLOCK).min(records.folders.len()) {
-                        if !query.prefix_candidate(records.prefixes[j], bound) {
+                    for offset in start..(start + BLOCK).min(records.folders.len()) {
+                        // Multi-term searches benefit from sequential reads because
+                        // fewer rows survive all terms and tie ordering matters less.
+                        let split = if query.single() {
+                            records.folders.len() / 8
+                        } else {
+                            records.folders.len()
+                        };
+                        let j = if offset < split {
+                            offset
+                        } else {
+                            records.folders.len() - 1 - (offset - split)
+                        };
+                        let filter = &records.filters[j];
+                        if !query.prefix_candidate(filter.prefixes, bound)
+                            || required & !filter.letters != 0
+                            || !query.folder_candidate(filter.pairs, filter.letters)
+                        {
                             continue;
                         }
                         let folder = &records.folders[j];
-                        if !query.folder_candidate(folder.pairs) {
+                        if !query.visible(folder.flags) {
                             continue;
                         }
                         ranked.begin_folder();
@@ -447,8 +499,9 @@ impl Catalog {
                                 continue;
                             }
                         }
-                        let parent_loses_ties =
-                            !folder.alternate_parent && ranked.parent_loses(&folder.path);
+                        let parent_loses_ties = rows.len() > 8
+                            && !folder.alternate_parent
+                            && ranked.parent_loses(&folder.path);
                         let cutoff = if parent_loses_ties {
                             ranked.worst().saturating_sub(1).min(bound)
                         } else {
@@ -456,10 +509,14 @@ impl Catalog {
                         };
                         for (i, &row) in rows.iter().enumerate() {
                             if i != 0 && i & 255 == 0 && canceled() {
-                                return Ranked::new(MAX_RESULTS);
+                                return Ranked::new(MAX_RESULTS + 1, after);
                             }
                             if !query.candidate(
-                                row.filter(folder.signature),
+                                row.filter(if query.single() && ranked.parent_missed() {
+                                    0
+                                } else {
+                                    folder.signature
+                                }),
                                 required,
                                 ranked.worst().min(cutoff),
                             ) {
@@ -494,12 +551,18 @@ impl Catalog {
             result
         });
         if canceled() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        ranked
-            .finish()
+        let mut hits = ranked.sorted();
+        let next = if hits.len() > MAX_RESULTS {
+            hits.pop();
+            hits.last().cloned()
+        } else {
+            None
+        };
+        let rows = hits
             .into_iter()
-            .filter_map(|path| {
+            .filter_map(|(_, path)| {
                 let key = PathKey::new(&path);
                 let record = data.normal.get(&key).or_else(|| data.admin.get(&key))?;
                 Some(ResultRow {
@@ -507,7 +570,8 @@ impl Catalog {
                     directory: record.directory(),
                 })
             })
-            .collect()
+            .collect();
+        (rows, next)
     }
 
     pub fn clear_admin(&self) {
@@ -538,7 +602,7 @@ fn insert(map: &mut Records, entries: impl IntoIterator<Item = (PathBuf, bool)>,
             _ => map.folder(parent),
         };
         slot = Some(i);
-        if map.folders[i].insert(&path, directory, scan, &mut map.prefixes[i]) {
+        if map.folders[i].insert(&path, directory, scan, &mut map.filters[i]) {
             map.count += 1;
         }
     }
@@ -633,14 +697,27 @@ fn normalize_wide(path: &Path) -> Vec<u16> {
     out
 }
 
+#[derive(Default)]
+pub(crate) struct Skips {
+    pub total: usize,
+    denied: usize,
+}
+
+impl Skips {
+    fn record(&mut self, error: io::Error) {
+        self.total += 1;
+        self.denied += usize::from(error.kind() == io::ErrorKind::PermissionDenied);
+    }
+}
+
 pub(crate) fn walk(
     start: &Path,
     exclusions: &Exclusions,
     other_roots: &[Root],
     canceled: impl Fn() -> bool,
     mut publish: impl FnMut(Vec<(PathBuf, bool)>),
-) -> usize {
-    let mut skipped = 0;
+) -> Skips {
+    let mut skipped = Skips::default();
     let mut directories = vec![start.to_owned()];
     let mut batch = Vec::with_capacity(BATCH);
     while let Some(directory) = directories.pop() {
@@ -649,15 +726,18 @@ pub(crate) fn walk(
         }
         let items = match fs::read_dir(&directory) {
             Ok(items) => items,
-            Err(_) => {
-                skipped += 1;
+            Err(error) => {
+                skipped.record(error);
                 continue;
             }
         };
         for item in items {
-            let Ok(item) = item else {
-                skipped += 1;
-                continue;
+            let item = match item {
+                Ok(value) => value,
+                Err(error) => {
+                    skipped.record(error);
+                    continue;
+                }
             };
             let path = item.path();
             if exclusions.contains(&path) {
@@ -665,9 +745,12 @@ pub(crate) fn walk(
             }
             // On Windows, DirEntry::metadata() reads cached WIN32_FIND_DATAW attributes
             // with zero extra syscall and exposes ALL reparse points (cloud, ProjFS, WCI).
-            let Ok(metadata) = item.metadata() else {
-                skipped += 1;
-                continue;
+            let metadata = match item.metadata() {
+                Ok(value) => value,
+                Err(error) => {
+                    skipped.record(error);
+                    continue;
+                }
             };
             let attrs = metadata.file_attributes();
             let is_directory = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -944,13 +1027,14 @@ impl Service {
         let scan = self.scan;
         let epoch = self.epoch.load(Ordering::Acquire);
         let canceled = || self.epoch.load(Ordering::Acquire) != epoch;
-        let mut skipped = 0;
+        let mut skipped = Skips::default();
         self.catalog.change(|data| {
             data.state.indexing = true;
             data.state.skipped = 0;
+            data.state.denied = 0;
         });
         for root in &self.roots {
-            skipped += walk(
+            let stats = walk(
                 &root.path,
                 &self.exclusions,
                 &self.roots,
@@ -960,6 +1044,8 @@ impl Service {
                         .change(|data| insert(&mut data.normal, batch, scan));
                 },
             );
+            skipped.total += stats.total;
+            skipped.denied += stats.denied;
             if canceled() {
                 return false;
             }
@@ -968,7 +1054,8 @@ impl Service {
             data.normal
                 .retain(|_, record| record.state >> 4 == (scan as u32 & 0x0fff_ffff));
             data.state.indexing = false;
-            data.state.skipped = skipped;
+            data.state.skipped = skipped.total;
+            data.state.denied = skipped.denied;
         });
         true
     }
@@ -1508,6 +1595,88 @@ mod tests {
     }
 
     #[test]
+    fn pages_cover_identical_names_and_lower_ranked_matches_once() {
+        let catalog = Catalog::default();
+        let paths: Vec<PathBuf> = (0..740)
+            .map(|i| PathBuf::from(format!(r"C:\{i:04}\item.txt")))
+            .collect();
+        catalog.change(|data| {
+            insert(
+                &mut data.normal,
+                paths.iter().rev().map(|p| (p.clone(), false)),
+                0,
+            );
+            insert(
+                &mut data.admin,
+                [
+                    (paths[0].clone(), false),
+                    (r"C:\tmp\item.txt.bak".into(), false),
+                ],
+                0,
+            );
+        });
+        catalog.0.write().unwrap().state.count = 300_000;
+        let mut got = Vec::new();
+        let mut cursor = None;
+        for _ in 0..8 {
+            let (rows, next) = catalog.page("item.txt", cursor.as_ref(), || false);
+            got.extend(rows.into_iter().map(|r| r.path));
+            cursor = next;
+        }
+        assert!(cursor.is_none());
+        assert_eq!(got.len(), 741);
+        assert_eq!(&got[..740], paths.as_slice());
+        assert_eq!(got[740], Path::new(r"C:\tmp\item.txt.bak"));
+    }
+
+    #[test]
+    fn full_last_page_has_no_more_results() {
+        let catalog = Catalog::default();
+        catalog.change(|data| {
+            insert(
+                &mut data.normal,
+                (0..100).map(|i| (format!(r"C:\a\doc-{i}").into(), false)),
+                0,
+            )
+        });
+        let (rows, more) = catalog.page("doc", None, || false);
+        assert_eq!(rows.len(), 100);
+        assert!(more.is_none());
+    }
+
+    #[test]
+    fn folder_filters_keep_parent_typos_and_newly_inserted_names() {
+        let catalog = Catalog::default();
+        catalog.change(|data| {
+            insert(&mut data.normal, [(r"C:\Taxes\old.txt".into(), false)], 0);
+        });
+        assert!(catalog.search("tax inovice", || false).is_empty());
+        catalog.change(|data| {
+            insert(
+                &mut data.normal,
+                (0..113).map(|i| (format!(r"C:\Taxes\invoice-{i:03}.pdf").into(), false)),
+                1,
+            );
+        });
+        for query in ["tax inovice", "taxse pdf", "invöice"] {
+            let (first, next) = catalog.page(query, None, || false);
+            assert_eq!(first.len(), 100);
+            let (rest, end) = catalog.page(query, next.as_ref(), || false);
+            assert_eq!(rest.len(), 13);
+            assert!(end.is_none());
+            assert!(first.last().unwrap().path < rest[0].path);
+        }
+    }
+
+    #[test]
+    fn denied_is_a_subset_of_scan_errors() {
+        let mut skips = Skips::default();
+        skips.record(io::Error::from_raw_os_error(5));
+        skips.record(io::Error::from_raw_os_error(2));
+        assert_eq!((skips.total, skips.denied), (2, 1));
+    }
+
+    #[test]
     fn ranking_matches_exhaustive_sort_with_ties_and_cancellation() {
         let catalog = Catalog::default();
         let words = [
@@ -1656,7 +1825,7 @@ mod tests {
                     .remove_subtree(&PathKey::new(Path::new(&format!(r"C:\f{i}"))));
             }
             assert_eq!(data.normal.len(), 500);
-            assert_eq!(data.normal.prefixes.len(), 500);
+            assert_eq!(data.normal.filters.len(), 500);
             for (i, f) in data.normal.folders.iter().enumerate() {
                 assert_eq!(data.normal.slots[&f.key], i);
             }
@@ -1677,6 +1846,6 @@ mod tests {
         records.remove_subtree(&PathKey::new(Path::new(r"C:\churn")));
         assert_eq!(records.len(), 0);
         assert!(records.folders.capacity() < peak_cap / 2);
-        assert!(records.prefixes.capacity() < peak_cap / 2);
+        assert!(records.filters.capacity() < peak_cap / 2);
     }
 }

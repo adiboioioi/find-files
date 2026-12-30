@@ -424,7 +424,8 @@ pub(crate) fn worker(mut args: impl Iterator<Item = OsString>) -> io::Result<()>
                     broken.set(true);
                 }
             },
-        );
+        )
+        .total;
         if broken.get() {
             return Ok(());
         }
