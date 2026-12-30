@@ -84,6 +84,9 @@ const HEADER_HEIGHT: i32 = 24;
 const PILL_WIDTH: i32 = 82;
 
 static UI_HWND: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+static SEARCH_HWND: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+static PANEL_BRUSH: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+static FIELD_BRUSH: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HotkeyFeedback {
@@ -242,11 +245,44 @@ unsafe extern "system" fn window_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Ui>;
-        if let Some(state) = pointer.as_ref()
-            && let Ok(mut ui) = state.try_borrow_mut()
-            && let Some(result) = ui.dispatch(message, wparam, lparam)
-        {
-            return result;
+        if let Some(state) = pointer.as_ref() {
+            if let Ok(mut ui) = state.try_borrow_mut() {
+                if let Some(result) = ui.dispatch(message, wparam, lparam) {
+                    return result;
+                }
+            } else {
+                // Re-entrant synchronous child/paint message while RefCell<Ui> is borrowed
+                // (e.g. during Ctrl+,, Ctrl+S, Esc, ShowWindow, SetFocus, MoveWindow, or MessageBoxW).
+                // Never fall through to DefWindowProcW's white background brush in dark mode.
+                match message {
+                    WM_ERASEBKGND => return 1,
+                    WM_CTLCOLOREDIT => {
+                        let field = FIELD_BRUSH.load(Ordering::Acquire);
+                        let panel = PANEL_BRUSH.load(Ordering::Acquire);
+                        if !panel.is_null() && !field.is_null() {
+                            let is_search =
+                                (lparam as HWND) == SEARCH_HWND.load(Ordering::Acquire);
+                            let (bg, brush) = if is_search {
+                                (PANEL, panel)
+                            } else {
+                                (FIELD, field)
+                            };
+                            SetBkColor(wparam as HDC, bg);
+                            SetTextColor(wparam as HDC, INK);
+                            return brush as isize;
+                        }
+                    }
+                    WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                        let panel = PANEL_BRUSH.load(Ordering::Acquire);
+                        if !panel.is_null() {
+                            SetBkMode(wparam as HDC, TRANSPARENT as i32);
+                            SetTextColor(wparam as HDC, INK);
+                            return panel as isize;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if message == WM_NCDESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -576,6 +612,7 @@ impl Ui {
                 ID_BACK,
             )?,
         };
+        SEARCH_HWND.store(self.controls.search, Ordering::Release);
         let corner = DWMWCP_ROUND;
         // SAFETY: All child windows are live and the DWM property points to a live value.
         unsafe {
@@ -950,6 +987,9 @@ impl Ui {
             WM_CLOSE => self.hide(),
             WM_DESTROY => {
                 UI_HWND.store(null_mut(), Ordering::Release);
+                SEARCH_HWND.store(null_mut(), Ordering::Release);
+                PANEL_BRUSH.store(null_mut(), Ordering::Release);
+                FIELD_BRUSH.store(null_mut(), Ordering::Release);
                 self.outside_clicks = None;
                 unsafe { RemovePropW(self.hwnd, wide(&self.prop_name).as_ptr()) };
                 self.tray(NIM_DELETE);
@@ -1063,7 +1103,7 @@ impl Ui {
             let width = area.right.max(scale(400));
             let height = area.bottom;
             let at = |control, x, y, w, h| {
-                MoveWindow(control, x, y, w, h, 1);
+                MoveWindow(control, x, y, w, h, 0);
             };
             // Search bar occupies the top 56 DIP directly (no header row).
             let right_reserve = if self.status.indexing && !self.editing {
@@ -1353,7 +1393,11 @@ impl Ui {
                 self.panel = CreateSolidBrush(PANEL);
                 self.field = CreateSolidBrush(FIELD);
             }
+            PANEL_BRUSH.store(self.panel, Ordering::Release);
+            FIELD_BRUSH.store(self.field, Ordering::Release);
         } else if !use_dark && !self.panel.is_null() {
+            PANEL_BRUSH.store(null_mut(), Ordering::Release);
+            FIELD_BRUSH.store(null_mut(), Ordering::Release);
             unsafe {
                 DeleteObject(self.panel);
                 DeleteObject(self.field);
@@ -1412,14 +1456,16 @@ impl Ui {
             ShowWindow(self.controls.status, SW_HIDE);
             ShowWindow(self.controls.keys, SW_HIDE);
         }
-        for (controls, visible) in [
-            (search.as_slice(), !editing),
-            (settings.as_slice(), editing),
-        ] {
-            for &control in controls {
-                unsafe { ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE }) };
-            }
+        let (show_now, hide_now): (&[HWND], &[HWND]) = if editing {
+            (settings.as_slice(), search.as_slice())
+        } else {
+            (search.as_slice(), settings.as_slice())
+        };
+        for &control in hide_now {
+            unsafe { ShowWindow(control, SW_HIDE) };
         }
+        self.resize_to_content();
+        self.layout();
         if editing {
             set_text(self.controls.hotkey, &self.settings.hotkey);
             let paths = self
@@ -1431,15 +1477,21 @@ impl Ui {
                 .join("\r\n");
             set_text(self.controls.exclusions, &paths);
             self.startup_checked = self.settings.startup;
-            unsafe {
-                InvalidateRect(self.controls.startup, null(), 0);
-                SetFocus(self.hwnd);
-            }
-        } else {
-            unsafe { SetFocus(self.controls.search) };
         }
-        self.resize_to_content();
-        self.layout();
+        for &control in show_now {
+            unsafe { ShowWindow(control, SW_SHOW) };
+        }
+        unsafe {
+            SetFocus(if editing {
+                self.hwnd
+            } else {
+                self.controls.search
+            });
+            for &control in show_now {
+                InvalidateRect(control, null(), 0);
+            }
+            InvalidateRect(self.hwnd, null(), 0);
+        }
     }
 
     fn register(&self, hotkey: &Hotkey, slot: i32) -> bool {
@@ -3509,7 +3561,9 @@ impl Ui {
                 let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
                 if ctrl && !alt && !shift && key == b'S' as u16 {
-                    self.save();
+                    if message.lParam & (1 << 30) == 0 {
+                        self.save();
+                    }
                     return true;
                 }
                 if matches!(
@@ -3550,22 +3604,29 @@ impl Ui {
         }
         let key = message.wParam as u16;
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        let is_repeat = message.lParam & (1 << 30) != 0;
         if key == VK_ESCAPE {
-            if self.editing {
-                self.set_view(false);
-            } else {
-                self.hide();
+            if !is_repeat {
+                if self.editing {
+                    self.set_view(false);
+                } else {
+                    self.hide();
+                }
             }
             return true;
         }
-        // Ctrl+S saves settings from anywhere inside Settings.
-        if self.editing && ctrl && key == b'S' as u16 {
-            self.save();
+        // Ctrl+S saves settings from anywhere inside Settings (swallow in Search to prevent control char).
+        if ctrl && key == b'S' as u16 {
+            if self.editing && !is_repeat {
+                self.save();
+            }
             return true;
         }
         // Ctrl+, opens Settings from search mode (matching macOS Spotlight convention)
-        if !self.editing && ctrl && key == VK_OEM_COMMA {
-            self.set_view(true);
+        if ctrl && key == VK_OEM_COMMA {
+            if !self.editing && !is_repeat {
+                self.set_view(true);
+            }
             return true;
         }
         if self.editing || ![self.controls.search, self.controls.list].contains(&focus) {

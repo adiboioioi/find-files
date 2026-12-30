@@ -4,12 +4,12 @@
 
 **Instant, Spotlight-style file and folder search for Windows 11.**
 
-[![Download v2.11.1](https://img.shields.io/badge/Download-v2.11.1-0A6B5C?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/adiboioioi/find-files/releases/tag/v2.11.1)
+[![Download v2.11.2](https://img.shields.io/badge/Download-v2.11.2-0A6B5C?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/adiboioioi/find-files/releases/tag/v2.11.2)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/adiboioioi/find-files/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white&color=141A16)](https://github.com/adiboioioi/find-files/actions/workflows/ci.yml)
 ![Portable 1.06 MB](https://img.shields.io/badge/Portable-1.06%20MB-0A6B5C?style=for-the-badge)
 ![License MIT](https://img.shields.io/badge/License-MIT-24292F?style=for-the-badge)
 
-**[Download v2.11.1](https://github.com/adiboioioi/find-files/releases/tag/v2.11.1)** · [Screenshots](#screenshots) · [Highlights](#highlights) · [Performance](#performance--memory-usage) · [Shortcuts](#keyboard-shortcuts) · [Report a bug](https://github.com/adiboioioi/find-files/issues/new?template=bug_report.yml)
+**[Download v2.11.2](https://github.com/adiboioioi/find-files/releases/tag/v2.11.2)** · [Screenshots](#screenshots) · [Highlights](#highlights) · [Performance](#performance--memory-usage) · [Shortcuts](#keyboard-shortcuts) · [Report a bug](https://github.com/adiboioioi/find-files/issues/new?template=bug_report.yml)
 
 *Lightweight single executable with zero extra runtime dependencies. No sign-in, telemetry, or internet required.*
 
@@ -66,7 +66,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 
 ### Memory, CPU & Idle Stress Tests
 
-| Metric | Earlier build | Latest (v2.11.1) | Change |
+| Metric | Earlier build | Latest (v2.11.2) | Change |
 |---|---:|---:|---:|
 | Peak RAM while searching (1.2M items) | 665 MB | **158–178 MB** | **−73% to −76%** |
 | Peak RAM while saving the index | 1,135 MB | **159 MB** | **−86%** |
@@ -99,7 +99,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 
 ## Getting Started
 
-1. Download **`FindFiles-v2.11.1.exe`** from the [Releases](https://github.com/adiboioioi/find-files/releases) page.
+1. Download **`FindFiles-v2.11.2.exe`** from the [Releases](https://github.com/adiboioioi/find-files/releases) page.
 2. Run it — Find Files opens immediately and starts building your local index.
 3. Click outside or press `Esc` to tuck it into the system tray. Use **Exit** from the tray icon menu to close it completely.
 
@@ -116,7 +116,7 @@ Benchmarked and stress-tested on Windows 11 x64 against a real-world local index
 
 ## Current Status & Notes
 
-Find Files **v2.11.1** is ready for everyday testing and early feedback. Please note:
+Find Files **v2.11.2** is ready for everyday testing and early feedback. Please note:
 
 - The executable is **unsigned** at this time.
 - Primary testing has been performed on Windows 11 x64 on a single PC; feedback from multi-monitor mixed-DPI setups, removable drives, and screen readers (Narrator) is welcome in Issues.
