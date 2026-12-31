@@ -993,6 +993,10 @@ impl Ui {
                 self.layout();
             }
             WM_CLOSE => self.hide(),
+            WM_ENDSESSION if wparam != 0 => {
+                // SAFETY: Destroy the popup so WM_DESTROY posts quit and Indexer::drop flushes dirty state.
+                unsafe { DestroyWindow(self.hwnd) };
+            }
             WM_DESTROY => {
                 UI_HWND.store(null_mut(), Ordering::Release);
                 SEARCH_HWND.store(null_mut(), Ordering::Release);

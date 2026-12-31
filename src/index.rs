@@ -806,16 +806,20 @@ fn traversable(path: &Path, is_reparse: bool) -> bool {
     }
 }
 
+const SAVE_INTERVAL: Duration = Duration::from_secs(900);
+
 enum Command {
     Mounts,
     Rebuild,
     Exclusions(Vec<PathBuf>),
     WatchEvent,
+    Stop,
 }
 
 pub(crate) struct Indexer {
     commands: mpsc::Sender<Command>,
     epoch: Arc<AtomicU64>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Indexer {
@@ -824,10 +828,14 @@ impl Indexer {
         let wake_tx = commands.clone();
         let epoch = Arc::new(AtomicU64::new(0));
         let worker_epoch = Arc::clone(&epoch);
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             Service::new(catalog, data_dir, paths, worker_epoch, wake_tx).run(receiver)
         });
-        Self { commands, epoch }
+        Self {
+            commands,
+            epoch,
+            worker: Some(worker),
+        }
     }
 
     fn send(&self, command: Command) {
@@ -843,6 +851,15 @@ impl Indexer {
     }
     pub fn exclusions(&self, paths: Vec<PathBuf>) {
         self.send(Command::Exclusions(paths));
+    }
+}
+
+impl Drop for Indexer {
+    fn drop(&mut self) {
+        self.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -898,8 +915,9 @@ impl Service {
         let mut next_mounts = Instant::now() + Duration::from_secs(60);
         let mut next_maintenance = Instant::now() + Duration::from_secs(300);
         let mut next_review = Instant::now() + Duration::from_secs(1800);
-        let mut next_save = Instant::now() + Duration::from_secs(30);
+        let mut next_save = Instant::now() + SAVE_INTERVAL;
         let mut dirty = false;
+        let mut stopping = false;
         loop {
             let mut refresh = false;
             let first = if rescan || more_events {
@@ -931,7 +949,11 @@ impl Service {
                         rescan = true;
                     }
                     Command::WatchEvent => {}
+                    Command::Stop => stopping = true,
                 }
+            }
+            if stopping {
+                break;
             }
             let now = Instant::now();
             if refresh || now >= next_mounts {
@@ -958,11 +980,14 @@ impl Service {
                 if completed {
                     self.save_cache();
                     dirty = false;
-                    next_save = Instant::now() + Duration::from_secs(30);
+                    next_save = Instant::now() + SAVE_INTERVAL;
                 }
             }
             if !rescan {
                 let (changed, lost, more) = self.apply_events();
+                if changed && !dirty {
+                    next_save = Instant::now() + SAVE_INTERVAL;
+                }
                 dirty |= changed;
                 rescan = lost;
                 more_events = more;
@@ -970,10 +995,11 @@ impl Service {
             if dirty && now >= next_save && !rescan {
                 self.save_cache();
                 dirty = false;
-                next_save = Instant::now() + Duration::from_secs(30);
+                next_save = Instant::now() + SAVE_INTERVAL;
             }
         }
-        if dirty {
+        self.watched.clear();
+        if dirty && !rescan {
             self.save_cache();
         }
     }
@@ -1847,5 +1873,52 @@ mod tests {
         assert_eq!(records.len(), 0);
         assert!(records.folders.capacity() < peak_cap / 2);
         assert!(records.filters.capacity() < peak_cap / 2);
+    }
+
+    #[test]
+    fn save_interval_is_debounced_and_indexer_stops_cleanly() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        assert_eq!(SAVE_INTERVAL, Duration::from_secs(900));
+
+        // Verify dirty events stay in memory until save_cache(), which writes cleanly with no .new leftovers.
+        let (mut service, root) = watcher_fixture("debounce-stop");
+        let _guard = Guard(root.path.clone());
+        fs::create_dir_all(&service.data_dir).unwrap();
+        let file = root.path.join("queued.txt");
+        fs::write(&file, b"ok").unwrap();
+        service
+            .watch_output
+            .send(Change {
+                root: Arc::clone(&root),
+                path: file,
+                remove: false,
+            })
+            .unwrap();
+        let (changed, lost, _) = service.apply_events();
+        assert!(changed && !lost);
+        assert!(!service.data_dir.join("index.bin").exists());
+        service.save_cache();
+        assert!(service.catalog.status().unwrap().warning.is_none());
+        assert!(service.data_dir.join("index.bin").exists());
+        let leftovers = fs::read_dir(&service.data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "new"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        // Verify Indexer::drop stops the worker cleanly without scanning host drives.
+        let stop_dir = std::env::temp_dir().join(format!("ff-stop-clean-{}", std::process::id()));
+        fs::create_dir_all(&stop_dir).unwrap();
+        let _stop_guard = Guard(stop_dir.clone());
+        let all_drives: Vec<PathBuf> = ('A'..='Z').map(|c| format!("{c}:\\").into()).collect();
+        let indexer = Indexer::start(Arc::default(), stop_dir, all_drives);
+        drop(indexer);
     }
 }
