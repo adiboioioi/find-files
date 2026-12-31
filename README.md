@@ -48,24 +48,46 @@
 
 ## Performance & Memory Usage
 
-### Find Files vs. Windows Search
+### Find Files vs. Windows Search and File Explorer
 
-On one Windows 11 laptop, **both engines found all 50 sampled Windows-indexed paths** within the first 100 results. Median search time was **10.49 ms for Find Files** and **68.18 ms for Windows Search**. That gives Find Files a **6.5× speedup** on this sample.
+**Windows Search returned exact names faster in the native API test. Find Files displayed results sooner in the keyboard test.** Both tests ran on one Windows 11 laptop. They measure different parts of the search experience.
 
-Each query used the file or folder name. Find Files used its normal fuzzy ranking. Windows Search used exact filename equality. A hit required the full path to match.
+#### Keyboard input to visible results
 
-### Short queries and typos
+We searched for the same 12 indexed text files six times per app. The timer stopped when the requested filename appeared in the first result row on screen. All 72 trials per app returned the correct path in the completed run.
 
-A separate test ran 12 queries five times each after warming up. The queries included `u`, `uos`, `report`, `inovice` and `tax inovice`. P95 is the time within which 95% of searches finished.
+| App | Median from final input | P95 from final input | Median from first key | P95 from first key |
+|---|---:|---:|---:|---:|
+| Find Files v2.11.3 | 46.15 ms | 57.65 ms | 60.79 ms | 73.05 ms |
+| File Explorer | 578.13 ms | 595.82 ms | 582.50 ms | 600.58 ms |
 
-| Search method | Median | P95 | 60 back-to-back queries |
-|---|---:|---:|---:|
-| **Find Files v2.11.3** | **6.56 ms** | **14.79 ms** | **0.438 s** |
-| Windows Search · filename prefix | 89.94 ms | 278.60 ms | 6.603 s |
-| Windows Search · indexed word prefix | 123.54 ms | 186.43 ms | 6.072 s |
-| Windows Search · filename substring | 384.72 ms | 3,571.09 ms | 37.007 s |
+The harness used Windows `SendInput` to type each filename rapidly into a focused search box. The final input batch contained the last character for Find Files and the last character plus Enter for Explorer. Both timers include input handling and rendering. They exclude launching the app and focusing the field.
 
-These methods can return different results. Find Files searches names and parent paths with typo tolerance. The Windows queries search filenames. The burst column sums the timed calls in a separate 60-query run.
+Find Files searched its global index. Explorer searched one indexed folder containing the test files in subfolders. The screen probe sampled roughly every 6 ms, so small timing differences are within its resolution.
+
+#### Native query to returned paths
+
+The native test used the same 12 files and a separate sample of 50 existing paths present in both indexes. Each engine received the full filename. Times include fetching up to 100 paths and retaining exact filename matches.
+
+| Workload | Find Files median | Find Files P95 | Windows Search median | Windows Search P95 |
+|---|---:|---:|---:|---:|
+| 12 test files, one identical hit each | 9.51 ms | 13.01 ms | 8.91 ms | 11.12 ms |
+| 50 existing paths, all attempts | 13.66 ms | 20.31 ms | 8.54 ms | 11.24 ms |
+| 33 of those 50 with identical exact-path sets at warm-up | 12.84 ms | 22.51 ms | 8.56 ms | 10.77 ms |
+
+On the 50 existing paths, Windows Search returned 50 targets and Find Files returned 49 on the first page. Timings for the full sample include misses. The 33-query subset includes only searches where both engines returned the same exact matches during warm-up. These samples cannot establish overall search accuracy.
+
+<details>
+<summary>How we measured and what limits the comparison</summary>
+
+- Windows 11 x64, Core i7-13650HX, 32 GB RAM, two local NTFS drives. Windows Search was temporarily enabled and catching up on indexing. Find Files scanned 1,175,071 entries for the native run. The two catalogs differ in scope.
+- The UI test used the released portable executable and a dedicated Explorer window. Each round alternated which app went first and rotated the order of the 12 filenames. Both apps had a warm-up pass.
+- A screen probe compared the filename pixels with a reference for each app and file. It required at least 92% text-mask overlap and checked the full path afterward. An earlier run stopped when one Explorer search exceeded five seconds. We repeated the entire run with a 30-second limit.
+- One optimized Rust process timed both native calls with the same clock. Windows Search used a persistent native OLE DB session with filename equality and no drive filter. Find Files used its regular fuzzy name and parent-path ranking. The harness applied the same case-insensitive exact-name check to both sets of returned paths. The native times include query construction and materializing the results.
+- The existing-path sample used 50 distinct ASCII basenames spaced across eligible entries from the first 2,000 Windows catalog rows on the C drive. Each native query ran once to warm up and six times for measurement. The harness alternated engine order and rotated queries. P95 uses nearest rank.
+- These results supersede the earlier Windows Search comparison. That test included PowerShell, ADO and a two-drive filter on the Windows side. The new native test bypasses those layers. Neither API timing measures File Explorer’s interface.
+
+</details>
 
 ### What changed in v2.11.3
 
@@ -80,16 +102,7 @@ These methods can return different results. Find Files searches names and parent
 
 The two versions returned identical first-page paths, order and file types in **360 paired runs** on the same index. In a separate check of 150 known paths, 144 appeared on the first page. Pressing `F3` reached the remaining six.
 
-<details>
-<summary>Test setup and limitations</summary>
-
-- Windows 11 Home x64, Intel Core i7-13650HX, 32 GB RAM, two local NTFS drives.
-- Find Files indexed 1,173,454 entries in 9.27 seconds. Windows denied access 98 times. The Windows Search catalog contained 155,547 rows on C: and none on D:. File Explorer can also traverse unindexed folders.
-- The known-path check sampled 50 paths per drive from Find Files and 50 from Windows Search. Each sample favors its source engine. These results do not establish laptop-wide recall.
-- Timings cover up to 100 results per query. Windows Search used a persistent ADO connection to SystemIndex, including provider and result-transfer time. Find Files used its optimized Rust search worker. The tests exclude typing delay, window rendering and File Explorer traversal.
-- Memory and CPU figures cover the Find Files benchmark worker. The popup and live filesystem watchers were inactive. Results vary with hardware, index coverage and query mix.
-
-</details>
+These version comparisons come from an earlier 1.17-million-entry run on the same laptop. The latency figures cover 12 queries over five warm passes. CPU and memory figures cover the benchmark worker with the popup and live drive monitoring inactive.
 
 ---
 
